@@ -1,5 +1,6 @@
 import math
 import random
+from collections import deque
 from collections.abc import Callable
 from typing import Any
 
@@ -18,13 +19,9 @@ from modules.util.torch_util import (
     create_mem_pool,
     create_stream_context,
     device_equals,
-    get_tensor_data,
     mem_pool_context,
     pin_tensor_,
-    replace_tensors_,
-    tensors_match_device,
     tensors_record_stream,
-    tensors_to_device_,
     torch_gc,
     unpin_tensor_,
 )
@@ -37,10 +34,33 @@ from tqdm import tqdm
 MESSAGES = []
 
 
+# Only relevant with activation offloading. Each layer-call the CPU enqueues ahead of the GPU floats one
+# layer's worth of activations - the forward's copy stays alive until its D2H runs, the backward's reload
+# destination is allocated when the CPU reaches the block - so the run-ahead has to be capped for peak VRAM
+# to be predictable at all. Saturation needs only enough queued work to cover CPU-side jitter (tens of ms)
+# against a layer-call of tens to hundreds of ms, so a small cap costs no throughput. 0 = unbounded.
+#
+# Also the number of trailing layers whose activations are not offloaded: the backward consumes N-1..0, so
+# the offloads still draining when the forward ends - at most this many - are the ones needed first. Keeping
+# those layers resident is free at this cap and saves a D2H/H2D round-trip of the same bytes.
+MAX_LAYER_CALLS_IN_FLIGHT = 2
+
+
 def log(msg: str = ''):
     pass
     # print(msg)
     # MESSAGES.append(msg)
+
+
+def flat_storage_view(tensor: torch.Tensor) -> torch.Tensor | None:
+    # Contiguous 1-D view over a tensor's whole storage region, or None if the strides leave gaps so that the
+    # elements between the first and last are not all part of this tensor. A permuted view of a freshly
+    # allocated tensor (a transpose, a head-split) is dense and yields a view; a slice of something larger
+    # does not. Copying through this view moves the bytes as-is instead of gathering them element by element.
+    span = 1 + sum((size - 1) * stride for size, stride in zip(tensor.shape, tensor.stride(), strict=True))
+    if span != tensor.numel():
+        return None
+    return torch.as_strided(tensor, (tensor.numel(),), (1,), tensor.storage_offset())
 
 
 def clone_tensor_allocator(tensor: torch.Tensor, non_blocking: bool = False) -> torch.Tensor:
@@ -109,6 +129,7 @@ class StaticLayerTensorAllocator:
             self.__allocation_end = cache_tensor_index * cache_tensor_size + cache_tensor_allocation_end
             self.__layer_allocator.ensure_allocation(cache_tensor_index)
             cache_tensor = self.__layer_allocator.cache_tensors[cache_tensor_index]
+            assert cache_tensor is not None
             allocated_tensor = cache_tensor[cache_tensor_allocation_end:cache_tensor_allocation_end + num_bytes]
             # log(f"--allocated: {self.__layer_allocator.cache_tensors[cache_tensor_index].device}/{num_bytes} bytes, between {self.__allocation_end} - {self.__allocation_end + num_bytes}/[{cache_tensor_index}] {cache_tensor_allocation_end} for layer {self.__layer_index}")
             self.__allocation_end += num_bytes
@@ -132,6 +153,7 @@ class StaticLayerTensorAllocator:
             new_allocation_start = align_down(cache_tensor_allocation_start - num_bytes)
             self.__layer_allocator.ensure_allocation(cache_tensor_index)
             cache_tensor = self.__layer_allocator.cache_tensors[cache_tensor_index]
+            assert cache_tensor is not None
             allocated_tensor = cache_tensor[new_allocation_start:new_allocation_start + num_bytes]
             self.__allocation_start = cache_tensor_index * cache_tensor_size + new_allocation_start
             # log(f"--allocated: {self.__layer_allocator.cache_tensors[cache_tensor_index].device}/{num_bytes} bytes, between {self.__allocation_start - num_bytes} - {self.__allocation_start}/[{cache_tensor_index}] {cache_tensor_allocation_start - num_bytes} for layer {self.__layer_index}")
@@ -220,7 +242,7 @@ class StaticLayerAllocator:
             # host/pinned cache, disk-streaming with cache_in_ram off: layers stream+quantize straight from the
             # checkpoint and evict back to meta, so no resident copy ever coexists with the pinned cache -- none of the
             # peak-doubling that justifies chunking below. A single large pinned buffer is fine: pin_tensor_ page-locks
-            # the existing scattered pages in place, and the CPU allocator has no pool to fragment. Same as the GPU cache.
+            # the existing scattered pages in place.
             num_cache_tensors = 1
         else:
             # host/pinned cache, resident model (classic offload, or streaming with cache_in_ram on): the chunks are
@@ -253,7 +275,7 @@ class StaticLayerAllocator:
             # create the cache tensor inside the MemPool so it lands in the pool's isolated segments. the buffers
             # are allocated lazily here (allocate_cache only sizes them), so the pool context wraps this
             # allocation rather than allocate_cache.
-            with mem_pool_context(self.__mem_pool):
+            with mem_pool_context(self.__mem_pool, device=self.device):
                 self.cache_tensors[cache_tensor_index] = \
                     torch.zeros((self.cache_tensor_size,), dtype=torch.int8, device=self.device)
 
@@ -303,8 +325,9 @@ class StaticLayerAllocator:
             return None
 
     def deallocate_layer(self, layer_index: int, deallocate_forward: bool):
-        if self.__tensor_allocators[layer_index] is not None:
-            self.__tensor_allocators[layer_index].deallocate(deallocate_forward)
+        allocator = self.__tensor_allocators[layer_index]
+        if allocator is not None:
+            allocator.deallocate(deallocate_forward)
             self.__tensor_allocators[layer_index] = None
 
 
@@ -331,15 +354,19 @@ class FullModelLayerAllocator:
     def __init__(self, device: torch.device):
         assert device.type == "cpu", "FullModelLayerAllocator is CPU-only"
         self.device = device
-        self.__buffer = None            # single flat int8 buffer holding every layer's packed weights
+        self.__buffer: torch.Tensor | None = None  # single flat int8 buffer holding every layer's packed weights
         self.__fill_offset = 0          # running fill cursor into __buffer (advances only during materialize)
-        self.__slots = {}               # frozen param tensor -> its permanent view into __buffer
+        self.__slots: dict[torch.Tensor, torch.Tensor] = {}  # frozen param -> permanent view into __buffer
         self.__is_buffer_pinned = False
+        self.__filled = False
 
     @property
     def filled(self) -> bool:
         # True once the buffer holds the model's weights -- distinguishes a cold materialize from a warm re-activate.
-        return len(self.__slots) > 0
+        return self.__filled
+
+    def mark_filled(self):
+        self.__filled = True
 
     def allocate_cache(self, layers: list[nn.Module], target_bytes: int, streaming: bool, cache_in_ram: bool):
         # create the full-model buffer if there is none; (re)pin on every activate. target_bytes is ignored -- every
@@ -363,6 +390,7 @@ class FullModelLayerAllocator:
 
     def fill(self, tensor: torch.Tensor) -> torch.Tensor:
         # carve this tensor's permanent slot out of the flat buffer and copy its quantized weight into it.
+        assert self.__buffer is not None
         num_bytes = tensor.numel() * tensor.element_size()
         slot = self.__buffer[self.__fill_offset:self.__fill_offset + num_bytes] \
             .view(dtype=tensor.dtype).view(size=tensor.shape)
@@ -399,6 +427,7 @@ class FullModelLayerAllocator:
         self.__buffer = None
         self.__fill_offset = 0
         self.__slots = {}
+        self.__filled = False
 
 
 class StaticActivationAllocator:
@@ -426,6 +455,10 @@ class StaticActivationAllocator:
         self.__allocated_bytes = 0
         self.__max_allocated_bytes = 0
 
+    @property
+    def allocated_bytes(self) -> int:
+        return self.__allocated_bytes
+
     def reserve_cache(self, tensors: list[torch.Tensor]):
         num_bytes = sum(tensor.element_size() * tensor.numel() for tensor in tensors) \
                     + len(tensors) * TENSOR_ALIGNMENT_BYTES  # add enough padding for alignment
@@ -447,8 +480,16 @@ class StaticActivationAllocator:
             self.__current_cache_tensor_offset = 0
 
         if not cache_found:
-            torch_gc()
-            cache_tensor = torch.zeros((num_bytes,), dtype=torch.int8, device=self.__device)
+            try:
+                cache_tensor = torch.zeros((num_bytes,), dtype=torch.int8, device=self.__device)
+            except (torch.OutOfMemoryError, MemoryError):
+                # collect only when the allocation actually needs the room. This runs once per activation that
+                # overflows the current cache tensor -- on the first step of a run that is every one of them --
+                # and torch_gc's synchronize + gc.collect + empty_cache measured ~350 ms each, 78 s over the 230
+                # allocations one LTX step makes, while none of them ever needed the room. A CUDA cache tensor
+                # raises OutOfMemoryError, a host one MemoryError.
+                torch_gc()
+                cache_tensor = torch.zeros((num_bytes,), dtype=torch.int8, device=self.__device)
             log(f"{self.__device}/allocating activations cache {num_bytes:_}, total: {self.__allocated_bytes:_}, max: {self.__max_allocated_bytes:_}")
 
             if self.__is_pinned:
@@ -514,7 +555,7 @@ class SyncEvent:
         if self.__torch_event is not None:
             self.__torch_event.record()
 
-    def wait(self, stream: torch.Stream, log_msg: str | None = None):
+    def wait(self, stream: torch.cuda.Stream | None, log_msg: str | None = None):
         if log_msg is None:
             log_msg = ""
 
@@ -522,6 +563,7 @@ class SyncEvent:
             log_msg = f"{log_msg}, {self.__log_msg}"
 
         if self.__torch_event is not None and stream is not None:
+            assert isinstance(self.__torch_event, torch.cuda.Event), "CUDA streams require CUDA events"
             stream.wait_event(self.__torch_event)
 
         log_msg = f"{log_msg}, {self.id}"
@@ -701,6 +743,23 @@ class LayerOffloadStrategy:
             return [x for x in layers if x < layer_index] + [x for x in layers if x >= layer_index]
 
 
+class _BoundaryActivation:
+    # Offloaded copy of a saved activation on the boundary path. Copy semantics (never mutate the saved
+    # tensor in place - it may be shared across blocks, e.g. a conditioning embedding). cpu holds the
+    # temp-device copy; gpu the reloaded train-device copy; event marks the reload transfer.
+    def __init__(self):
+        self.cpu = None
+        self.gpu = None
+        self.event = None
+        # the source tensor's stride, restored on reload. A saved activation is often a permuted view
+        # (an attention output, a head-split), and the compiled backward asserts on exact strides, so
+        # handing it back contiguous fails assert_size_stride rather than silently computing wrong.
+        self.stride = None
+        # whether the source's storage region was dense, so both legs could move it as flat storage rather
+        # than reordering elements through a copy kernel.
+        self.dense = False
+
+
 class LayerOffloadConductor:
     __module: nn.Module
 
@@ -708,7 +767,6 @@ class LayerOffloadConductor:
     __layer_device_map: list[torch.device | None]
     __layer_offload_fraction: float
 
-    __layer_activations_included_offload_param_indices_map: list[list[int]]
 
     __train_device: torch.device
     __temp_device: torch.device
@@ -717,9 +775,9 @@ class LayerOffloadConductor:
     __offload_layers: bool
     __async_transfer: bool
 
-    __train_stream: torch.Stream | None
-    __layer_transfer_stream: torch.Stream | None
-    __activations_transfer_stream: torch.Stream | None
+    __train_stream: torch.cuda.Stream | None
+    __layer_transfer_stream: torch.cuda.Stream | None
+    __activations_transfer_stream: torch.cuda.Stream | None
 
     __train_device_layer_allocator: StaticLayerAllocator
     __temp_device_layer_allocator: StaticLayerAllocator | FullModelLayerAllocator
@@ -728,13 +786,9 @@ class LayerOffloadConductor:
     __layer_train_event_map: list[SyncEvent]
     __layer_transfer_event_map: list[SyncEvent]
 
-    __activations_map: dict[int, Any]
-    __call_index_layer_index_map: dict[int, int]
-    __activations_transfer_event_map: dict[int, SyncEvent]
 
-    __offload_strategy = LayerOffloadStrategy | None
-    __is_forward_pass: bool
-    __keep_graph: bool
+    __offload_strategy: LayerOffloadStrategy | None
+    __backward_follows: bool
 
     __materialized: bool
 
@@ -763,7 +817,6 @@ class LayerOffloadConductor:
         self.__layer_device_map = []
         self.__layer_offload_fraction = part.offload_fraction
 
-        self.__layer_activations_included_offload_param_indices_map = []
 
         self.__train_device = torch.device(config.train_device)
         self.__temp_device = torch.device(config.temp_device)
@@ -793,13 +846,13 @@ class LayerOffloadConductor:
         self.__layer_train_event_map = []
         self.__layer_transfer_event_map = []
 
-        self.__activations_map = {}
-        self.__call_index_layer_index_map = {}
-        self.__activations_transfer_event_map = {}
+        self.__boundary_activations = {}
 
         self.__offload_strategy = None
-        self.__is_forward_pass = False
-        self.__keep_graph = False
+        self.__backward_follows = False
+        self.__inflight_call_events = deque()
+        self.__inflight_transfer_events = deque()
+        self.__warned_non_dense = False
 
         self.__materialized = False
 
@@ -814,20 +867,22 @@ class LayerOffloadConductor:
     def offload_activated(self) -> bool:
         return self.__offload_activations or self.__offload_layers
 
+    def offloads_activations(self) -> bool:
+        return self.__offload_activations
+
     def evict(self, to_meta: bool = False) -> bool:
         # returns whether anything was actually evicted, so the caller can skip its gc when nothing moved.
-        # Nothing is resident while __materialized is False, so every transfer wait, device walk and collection
-        # below would be pure overhead - and materialize_only() evicts every part it doesn't want on each call,
-        # so in steady state most of these are repeat evictions of an already evicted part. The rollback in
-        # materialize() calls __evict_to_temp/__evict_to_meta directly and so is unaffected by this guard: it
-        # has to run precisely when __materialized is still False but weights are resident.
-        if not self.__materialized:
+        # Nothing is resident on train_device while __materialized is False, so a normal temp-device evict is
+        # a no-op; however, a to_meta=True evict still needs to drop weights that were previously parked on
+        # temp_device back to meta (when __materialized is False while _is_evicted(self.__module) is False).
+        # The rollback in materialize() calls __evict_to_temp/__evict_to_meta directly and so is unaffected by
+        # this guard: it has to run precisely when __materialized is still False but weights are resident.
+        if not self.__materialized and not (to_meta and not _is_evicted(self.__module)):
             return False
 
         torch_gc()
 
         self.__wait_all_layer_transfers()
-        self.__wait_all_activation_transfers()
 
         log("to temp device")
 
@@ -849,8 +904,10 @@ class LayerOffloadConductor:
         if self.__simplex_active:
             # every frozen weight already lives in the permanent CPU buffer; repoint the layers that were
             # resident in the now-freed GPU ring back to their dormant CPU slots.
+            assert isinstance(self.__temp_device_layer_allocator, FullModelLayerAllocator)
             self.__temp_device_layer_allocator.repoint_all()
-            for layer_index in range(len(self.__layers)):
+            for layer_index, layer in enumerate(self.__layers):
+                self.__simplex_layer_remainder_to(layer, self.__temp_device)
                 self.__layer_device_map[layer_index] = None
         else:
             for layer_index, layer in enumerate(self.__layers):
@@ -876,13 +933,17 @@ class LayerOffloadConductor:
         torch_gc()
 
         self.__wait_all_layer_transfers()
-        self.__wait_all_activation_transfers()
 
         streaming = materialize_fn is not None
+        simplex_allocator = self.__temp_device_layer_allocator \
+            if isinstance(self.__temp_device_layer_allocator, FullModelLayerAllocator) else None
 
         log("to train device")
 
         try:
+            if streaming:
+                # Resolve meta parameter dtypes before predicting layer bytes or allocating either offload arena.
+                materialize_fn(self.__module, self.__train_device, train_dtype, prepare_only=True)
             self.__measure_compressed_sizes(materialize_fn, train_dtype, name)
 
             self.__offload_strategy = LayerOffloadStrategy(self.__layers, self.__layer_offload_fraction)
@@ -908,13 +969,13 @@ class LayerOffloadConductor:
             disk_bar = tqdm(total=cold_layers, unit="layer", desc=f"streaming {name}", leave=False) \
                 if cold_layers > 0 else None
 
-            already_filled = self.__temp_device_layer_allocator.filled if self.__simplex_active else False
+            already_filled = simplex_allocator.filled if simplex_allocator is not None else False
 
             # per-layer materialize helpers, shared by the simplex and static paths below
             def bring_to_train_device(layer, layer_index):
                 # get the layer's weights onto the train device: stream+quantize from the checkpoint if the layer
                 # was evicted to disk, otherwise a plain device move of the still-resident weights.
-                if streaming and _is_evicted(layer):
+                if materialize_fn is not None and _is_evicted(layer):
                     materialize_fn(
                         layer, self.__train_device, train_dtype, self.__disk_layer_key_prefixes[layer_index])
                     if disk_bar is not None:
@@ -925,6 +986,7 @@ class LayerOffloadConductor:
             def copy_into_gpu_ring(layer, layer_index):
                 # copy the layer's weights into its GPU ring cache slot and mark it train-device resident
                 allocator = self.__train_device_layer_allocator.get_allocator(layer_index, allocate_forward=True)
+                assert allocator is not None
                 for module in layer.modules():
                     offload_quantized(module, self.__train_device, place=allocator.place)
                 self.__layer_device_map[layer_index] = self.__train_device
@@ -935,19 +997,21 @@ class LayerOffloadConductor:
                 log(f"layer {layer_index} to train device")
 
                 if self.__simplex_active:
+                    assert simplex_allocator is not None
                     if not already_filled:
                         # the buffer is empty: bring the layer in, then copy each weight into its slot in the
                         # full-model CPU buffer -- a GPU->CPU copy that runs once per fill of the buffer.
                         bring_to_train_device(layer, layer_index)
                         for module in layer.modules():
                             for tensor in get_offload_tensors(module):
-                                tensor.data = self.__temp_device_layer_allocator.fill(tensor)
+                                tensor.data = simplex_allocator.fill(tensor)
                     else:
                         # the buffer survived the evict, which freed only the GPU ring the weights viewed, so
                         # re-point each weight at its surviving slot -- no copy, no stream.
                         for module in layer.modules():
                             for tensor in get_offload_tensors(module):
-                                tensor.data = self.__temp_device_layer_allocator.slot_for(tensor)
+                                tensor.data = simplex_allocator.slot_for(tensor)
+                        self.__simplex_layer_remainder_to(layer, self.__train_device)
 
                     if layer_index in self.__offload_strategy.initial_loaded_layers:
                         # dual residency: also copy the CPU slot into the GPU ring; the CPU slot stays filled but
@@ -962,11 +1026,13 @@ class LayerOffloadConductor:
                     else:
                         # copy into the pinned CPU cache slot for an offloaded layer
                         allocator = self.__temp_device_layer_allocator.get_allocator(layer_index, allocate_forward=True)
+                        assert allocator is not None
                         for module in layer.modules():
                             offload_quantized(module, self.__temp_device, place=allocator.place)
                         self.__layer_device_map[layer_index] = self.__temp_device
 
                 if self.__async_transfer:
+                    assert self.__train_stream is not None
                     event = SyncEvent(self.__train_stream.record_event(), f"train on {self.__train_device}")
                     self.__layer_train_event_map[layer_index] = event
 
@@ -983,13 +1049,17 @@ class LayerOffloadConductor:
                                dest_pool=self.__train_device_layer_allocator.mem_pool)
                 self.__disk_remainder_materialized = True
                 self.__relocate_quantized_remainder_to_pool()
+            if self.__simplex_active:
+                assert simplex_allocator is not None
+                simplex_allocator.mark_filled()
         except Exception:
             # a materialize that fails partway (typically OOM) leaves layers/cache tensors resident while
             # __materialized is still False, so a later evict() would skip them and strand that VRAM. Force the unit
             # back to its pre-materialize state, keyed on the actual weight state: a parameter still on meta means a
             # cold disk-stream was in flight, so meta is the only valid target (re-stream next time, lossless since
             # frozen); otherwise roll back to the temp device and keep the resident quantized copy.
-            if any(parameter.is_meta for parameter in self.__module.parameters()):
+            incomplete_simplex = streaming and simplex_allocator is not None and not simplex_allocator.filled
+            if incomplete_simplex or any(parameter.is_meta for parameter in self.__module.parameters()):
                 self.__evict_to_meta()
             else:
                 self.__evict_to_temp()
@@ -1001,10 +1071,7 @@ class LayerOffloadConductor:
         self.__materialized = True
         return True
 
-    def add_layer(self, layer: nn.Module, included_offload_param_indices: list[int] = None):
-        if included_offload_param_indices is None:
-            included_offload_param_indices = []
-
+    def add_layer(self, layer: nn.Module):
         self.__layers.append(layer)
         self.__layer_device_map.append(None)
         self.__layer_train_event_map.append(SyncEvent())
@@ -1012,105 +1079,84 @@ class LayerOffloadConductor:
         # checkpoint-absolute path of this layer, for the per-layer disk stream (empty for a layer built outside self.__module)
         self.__disk_layer_key_prefixes.append(self.__disk_module_name_by_id.get(id(layer), ""))
 
-        self.__layer_activations_included_offload_param_indices_map.append(included_offload_param_indices)
-
-    def start_forward(self, keep_graph: bool):
+    def start_forward(self, backward_follows: bool):
         log("starting forward")
 
         if not self.__materialized:
             return
 
         if self.__async_transfer:
+            assert self.__layer_transfer_stream is not None and self.__train_stream is not None
             self.__layer_transfer_stream.wait_stream(self.__train_stream)
         self.__wait_all_layer_transfers()
         self.__clear_activations()
 
-        self.__is_forward_pass = True
-        self.__keep_graph = keep_graph
+        self.__backward_follows = backward_follows
+        # events from the previous step refer to work the GPU has long finished; carrying them over would
+        # make the first calls of this pass wait on stale entries.
+        self.__inflight_call_events.clear()
+        self.__inflight_transfer_events.clear()
 
-    def before_layer(self, layer_index: int, call_index: int, activations: Any) -> Any:
-        log()
-        log(f"before layer {layer_index}, {call_index}")
+    def __schedule_layer_offload(self, layer_index: int, is_forward: bool, is_next_forward: bool):
+        # windowed layer load/offload schedule around layer_index, in the direction the caller is
+        # running: the boundaries know whether they are in the forward or the backward pass.
+        if not self.__offload_layers:
+            return
 
-        if not self.__materialized:
-            return activations
+        self.__wait_layer_transfer(layer_index)
 
-        self.__call_index_layer_index_map[call_index] = layer_index
+        self.__schedule_deferred_layers_to_temp(except_layer=layer_index)
+        for i in self.__offload_strategy.get_layers_to_offload(
+                layer_index=layer_index,
+                is_forward=is_forward,
+                is_next_forward=is_next_forward,
+                loaded_layers=self.__get_loaded_layers(),
+        ):
+            self.__schedule_layer_to(i, self.__temp_device, is_forward=is_forward)
 
-        if torch.is_grad_enabled() and self.__is_forward_pass:
-            # Offloading can only be used with the use_reentrant=True checkpointing variant.
-            # Gradients are only enabled during the back pass.
-            log("starting backward")
-            self.__is_forward_pass = False
+        for i in self.__offload_strategy.get_layers_to_load(
+                layer_index=layer_index,
+                is_forward=is_forward,
+                is_next_forward=is_next_forward,
+                loaded_layers=self.__get_loaded_layers(),
+        ):
+            self.__schedule_layer_to(i, self.__train_device, is_forward=is_forward)
 
-        if self.__offload_activations and not self.__is_forward_pass:
-            self.__wait_activations_transfer(call_index)
-
-            tensor_indices = self.__layer_activations_included_offload_param_indices_map[layer_index]
-
-            if call_index in self.__activations_map:
-                # during the back pass, replace activations with saved acitvations
-                replace_tensors_(activations, self.__activations_map.pop(call_index), tensor_indices)
-
-            # if current activations are not on train_device, move them now
-            if not tensors_match_device(
-                    activations, self.__train_device,
-                    tensor_indices):
-                log(f"activations for layer {layer_index} not loaded to train device, transferring now")
-                self.__schedule_activations_to_device(
-                    activations, self.__train_device, call_index, wait_train_stream=False)
-                self.__wait_activations_transfer(call_index)
-
-            # schedule previous activations to the train device
-            if call_index - 1 in self.__activations_map:
-                self.__schedule_activations_to_device(
-                    self.__activations_map[call_index - 1], self.__train_device, call_index - 1,
-                    wait_train_stream=False)
-
-        # schedule loading of the next layer and offloading of the previous layer
-        if self.__offload_layers:
-            self.__wait_layer_transfer(layer_index)
-
-            self.__schedule_deferred_layers_to_temp(except_layer=layer_index)
-            for i in self.__offload_strategy.get_layers_to_offload(
-                    layer_index=layer_index,
-                    is_forward=self.__is_forward_pass,
-                    is_next_forward=not self.__keep_graph,
-                    loaded_layers=self.__get_loaded_layers(),
-            ):
-                self.__schedule_layer_to(i, self.__temp_device, is_forward=self.__is_forward_pass)
-
-            for i in self.__offload_strategy.get_layers_to_load(
-                    layer_index=layer_index,
-                    is_forward=self.__is_forward_pass,
-                    is_next_forward=not self.__keep_graph,
-                    loaded_layers=self.__get_loaded_layers(),
-            ):
-                self.__schedule_layer_to(i, self.__train_device, is_forward=self.__is_forward_pass)
-
-        return activations
-
-    def after_layer(self, layer_index: int, call_index: int, activations: Any):
-        log(f"after layer {layer_index}, {call_index}")
-
+    def before_layer(self, layer_index: int, is_forward: bool):
+        # called before a block runs. Waits for this layer's transfer and slides the load window.
         if not self.__materialized:
             return
 
-        # record stream
-        if self.__async_transfer:
-            tensors_record_stream(self.__train_stream, activations)
+        # block until compute and activation transfers have caught up to within MAX_LAYER_CALLS_IN_FLIGHT,
+        # so the floating activations stay bounded.
+        if MAX_LAYER_CALLS_IN_FLIGHT > 0:
+            queues = (("compute", self.__inflight_call_events), ("transfer", self.__inflight_transfer_events))
+            for name, queue in queues:
+                while len(queue) > MAX_LAYER_CALLS_IN_FLIGHT:
+                    queue.popleft().synchronize(f"layer-calls-in-flight cap ({name})")
 
-        # save activations during the forward pass to make them accessible during the backward pass
-        if self.__offload_activations and self.__keep_graph and self.__is_forward_pass:
-            log(f"saving layer {call_index} activations for back pass")
-            self.__activations_map[call_index] = activations
-            self.__schedule_activations_to_device(activations, self.__temp_device, call_index, wait_train_stream=True)
+        self.__schedule_layer_offload(layer_index, is_forward, not self.__backward_follows)
 
-        if self.__async_transfer:
-            event = SyncEvent(self.__train_stream.record_event(), f"train on {self.__train_device}")
-            self.__layer_train_event_map[layer_index] = event
+    def after_layer(self, layer_index: int, activations: Any):
+        # called once this layer's compute is enqueued. Keeps the block's output/grad alive until the train
+        # stream reaches it, and records the event a later offload of this layer has to wait for.
+        if not self.__materialized or not self.__async_transfer:
+            return
+        tensors_record_stream(self.__train_stream, activations)
+        event = SyncEvent(self.__train_stream.record_event(), f"train on {self.__train_device}")
+        self.__layer_train_event_map[layer_index] = event
+        # the same event, queued in call order, is what the run-ahead cap waits on
+        self.__inflight_call_events.append(event)
 
-    def __measure_compressed_sizes(self, materialize_fn: Callable | None, train_dtype: DataType, name: str):
+        # Second marker, on the activations transfer stream, which trails the train stream by its own queue
+        # (measured ~106ms median, ~12 layer-calls of float against a cap of 2). An offloaded activation's
+        # source block is pinned until its D2H actually executes, so this is the distance that holds memory.
+        if self.__offload_activations:
+            self.__inflight_transfer_events.append(
+                SyncEvent(self.__activations_transfer_stream.record_event(), "activations transfer"))
+
+    def __measure_compressed_sizes(
+            self, materialize_fn: Callable | None, train_dtype: DataType | None, name: str | None):
         # a compressed weight's blob length is data-dependent, so the arenas cannot be sized before every layer has
         # been compressed once, and sizing them from the uncompressed footprint would cancel the saving. Stream each
         # layer, compress it, keep the measured length and drop it back to meta: one extra streaming pass, no peak
@@ -1146,6 +1192,14 @@ class LayerOffloadConductor:
         self.__temp_device_activations_allocator.deallocate_cache()
         self.__materialized = False
 
+    def __simplex_layer_remainder_to(self, layer: nn.Module, device: torch.device):
+        # The permanent slots cover only offload tensors. Norms and block-direct parameters must also move
+        # on eviction/reactivation; buffers are already handled by __module_to_device_except_layers.
+        offloaded = {tensor for module in layer.modules() for tensor in get_offload_tensors(module)}
+        for parameter in layer.parameters():
+            if parameter not in offloaded and not parameter.is_meta:
+                parameter.data = parameter.data.to(device=device)
+
     def __module_to_device_except_layers(
             self,
             device: torch.device,
@@ -1163,7 +1217,7 @@ class LayerOffloadConductor:
                 # there fragments it and strands the region when the remainder is evicted. A weight from cpu/temp (warm
                 # cache_in_ram re-activate) lands in the pool directly; one already on the train device is relocated
                 # with a clone.
-                with mem_pool_context(pool):
+                with mem_pool_context(pool, device=device):
                     return t.clone() if device_equals(t.device, device) else t.to(device=device)
 
             return t.to(device=device)
@@ -1180,7 +1234,7 @@ class LayerOffloadConductor:
         pool = self.__train_device_layer_allocator.mem_pool
 
         def pool_clone(tensor, non_blocking=False):
-            with mem_pool_context(pool):
+            with mem_pool_context(pool, device=tensor.device):
                 return tensor.clone()
 
         layer_modules = {module for layer in self.__layers for module in layer.modules()}
@@ -1189,9 +1243,7 @@ class LayerOffloadConductor:
                 offload_quantized(module, self.__train_device, place=pool_clone)
 
     def __clear_activations(self):
-        self.__activations_map.clear()
-        self.__call_index_layer_index_map.clear()
-        self.__activations_transfer_event_map.clear()
+        self.__boundary_activations.clear()
         self.__temp_device_activations_allocator.deallocate()
 
     def __wait_all_layer_train(self):
@@ -1201,11 +1253,6 @@ class LayerOffloadConductor:
     def __wait_all_layer_transfers(self):
         for layer_index in range(len(self.__layers)):
             self.__wait_layer_transfer(layer_index)
-
-    def __wait_all_activation_transfers(self):
-        call_indices = list(self.__activations_transfer_event_map.keys())
-        for call_index in call_indices:
-            self.__wait_activations_transfer(call_index)
 
     def __wait_layer_train(self, layer_index: int):
         self.__layer_train_event_map[layer_index] \
@@ -1217,12 +1264,6 @@ class LayerOffloadConductor:
             self.__layer_transfer_event_map[layer_index] \
                 .wait(self.__train_stream, f"wait layer transfer {layer_index}")
             self.__layer_transfer_event_map[layer_index] = SyncEvent()
-
-    def __wait_activations_transfer(self, call_index: int):
-        event = self.__activations_transfer_event_map.pop(call_index, None)
-
-        if event is not None:
-            event.wait(self.__train_stream, f"wait activations transfer {call_index}")
 
     def __schedule_layer_to(
             self,
@@ -1274,6 +1315,7 @@ class LayerOffloadConductor:
             layer_deallocator.deallocate_layer(layer_index, deallocate_forward=is_forward)
 
             if self.__async_transfer:
+                assert self.__layer_transfer_stream is not None
                 event = SyncEvent(self.__layer_transfer_stream.record_event(), f"transfer to {device}")
                 self.__layer_transfer_event_map[layer_index] = event
                 log(f"schedule layer {layer_index} to {str(device)}, {event}")
@@ -1294,40 +1336,92 @@ class LayerOffloadConductor:
                 continue
             self.__schedule_layer_to(layer_index, device=self.__temp_device, is_forward=False)
 
-    def __schedule_activations_to_device(
-            self,
-            activations: Any,
-            device: torch.device,
-            call_index: int,
-            wait_train_stream: bool,
-    ):
-        log(f"schedule {call_index} activations to {str(device)}")
-        layer_index = self.__call_index_layer_index_map[call_index]
+    def pack_activation(self, layer_index: int, tensor: torch.Tensor):
+        # Copies rather than moving in place, so a tensor still referenced by other blocks (e.g. a shared
+        # conditioning embedding) is never corrupted. The caller selects which tensors to offload.
+        if not self.__materialized or not self.__offload_activations \
+                or not device_equals(tensor.device, self.__train_device) \
+                or layer_index >= len(self.__layers) - MAX_LAYER_CALLS_IN_FLIGHT:
+            return tensor
 
-        activations_allocator = self.__temp_device_activations_allocator \
-            if device_equals(device, self.__temp_device) \
-            else None
-
-        allocator_fn = activations_allocator.allocate_like if activations_allocator is not None else None
-
-        event = None
-        if wait_train_stream and self.__async_transfer:
-            event = SyncEvent(self.__train_stream.record_event(), f"train before activations transfer {call_index}")
+        handle = _BoundaryActivation()
+        handle.stride = tensor.stride()
+        # Transfer the storage as-is when the tensor is dense, so both sides of the copy are contiguous and
+        # equal-length and the transfer stays a DMA. Non-dense tensors have no flat view and fall back to the
+        # logical copy, which reorders elements through a kernel but is always correct.
+        source = flat_storage_view(tensor)
+        handle.dense = source is not None
+        if source is None:
+            source = tensor
+            if not self.__warned_non_dense:
+                # not expected with the current save set (SDPA and mm outputs are fresh allocations), but a
+                # chunk or slice would land here, so say so rather than silently paying the kernel path.
+                # Warn rather than raise: a save set that widens to include a view should get slower, not
+                # abort a training run.
+                self.__warned_non_dense = True
+                print("non-dense activation offloaded via the logical copy path: "
+                      f"layer {layer_index}, shape {tuple(tensor.shape)}, stride {tensor.stride()}")
 
         with create_stream_context(self.__activations_transfer_stream):
-            tensor_indices = self.__layer_activations_included_offload_param_indices_map[layer_index]
+            if self.__async_transfer:
+                self.__activations_transfer_stream.wait_stream(self.__train_stream)
+            self.__temp_device_activations_allocator.reserve_cache([tensor])
+            handle.cpu = self.__temp_device_activations_allocator.allocate_like(tensor)
+            destination = handle.cpu.view(-1) if handle.dense else handle.cpu
+            destination.copy_(source, non_blocking=self.__async_transfer)
+            if self.__async_transfer:
+                tensors_record_stream(self.__activations_transfer_stream, tensor)  # source alive until copied
 
+        self.__boundary_activations.setdefault(layer_index, []).append(handle)
+        return handle
+
+    def __reload_activation(self, handle: '_BoundaryActivation'):
+        if handle.gpu is not None:
+            return
+        # Allocate under the train stream: the allocator's free lists are per-stream, so a destination
+        # homed on the transfer stream can never be reused by compute and forms a second segment pool.
+        # Dense tensors allocate contiguous and get the recorded layout as_strided over them, so the DMA
+        # moves storage without reordering. empty_strided is the non-dense fallback.
+        with create_stream_context(self.__train_stream):
+            if handle.dense:
+                flat = torch.empty(handle.cpu.numel(), dtype=handle.cpu.dtype, device=self.__train_device)
+                handle.gpu = torch.as_strided(flat, handle.cpu.shape, handle.stride)
+            else:
+                handle.gpu = torch.empty_strided(
+                    handle.cpu.shape, handle.stride, dtype=handle.cpu.dtype, device=self.__train_device)
+
+        # the allocator may have just reclaimed this block from still-queued train work, which the H2D on
+        # the transfer stream would otherwise overwrite. Recorded, not waited on here, so the transfer
+        # still overlaps the current layer's compute.
+        event = SyncEvent(self.__train_stream.record_event(), "train before activation reload") \
+            if self.__async_transfer else None
+
+        with create_stream_context(self.__activations_transfer_stream):
             if event is not None:
                 event.wait(self.__activations_transfer_stream)
-
-            tensors = get_tensor_data(activations, tensor_indices)
-            if activations_allocator is not None:
-                activations_allocator.reserve_cache(tensors)
-            tensors_to_device_(activations, device, tensor_indices, non_blocking=self.__async_transfer, allocator=allocator_fn)
-
+            if handle.dense:
+                flat_storage_view(handle.gpu).copy_(handle.cpu.view(-1), non_blocking=self.__async_transfer)
+            else:
+                handle.gpu.copy_(handle.cpu, non_blocking=self.__async_transfer)
             if self.__async_transfer:
-                tensors_record_stream(self.__activations_transfer_stream, tensors)
-                self.__activations_transfer_event_map[call_index] = \
-                    SyncEvent(self.__activations_transfer_stream.record_event(), f"transfer to {device}")
+                tensors_record_stream(self.__activations_transfer_stream, handle.gpu)
+                handle.event = SyncEvent(self.__activations_transfer_stream.record_event())
 
-            del tensors
+    def prefetch_activations(self, layer_index: int):
+        # reload a block's offloaded activations one block ahead so unpack only waits on the transfer
+        if not self.__materialized or not self.__offload_activations:
+            return
+        for handle in self.__boundary_activations.get(layer_index, []):
+            self.__reload_activation(handle)
+
+    def unpack_activation(self, handle: Any):
+        if not isinstance(handle, _BoundaryActivation):
+            return handle  # was not offloaded
+        self.__reload_activation(handle)  # no-op if already prefetched
+        if self.__async_transfer and handle.event is not None:
+            handle.event.wait(self.__train_stream)
+            tensors_record_stream(self.__train_stream, handle.gpu)
+        gpu = handle.gpu
+        handle.gpu = None
+        handle.event = None
+        return gpu

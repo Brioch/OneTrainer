@@ -1,8 +1,10 @@
+import os
 from abc import ABCMeta
 from collections.abc import Callable
-from contextlib import nullcontext
+from contextlib import contextmanager, nullcontext
 from uuid import uuid4
 
+from modules.model.util.ModelCaptionDropoutMixin import ModelCaptionDropoutMixin
 from modules.module.EMAModule import EMAModuleWrapper
 from modules.module.LoRAModule import LoRAModuleWrapper
 from modules.util.config.TrainConfig import TrainConfig
@@ -14,7 +16,14 @@ from modules.util.enum.ModelType import ModelType
 from modules.util.LayerOffloadConductor import LayerOffloadConductor
 from modules.util.modelSpec.ModelSpec import ModelSpec
 from modules.util.NamedParameterGroup import NamedParameterGroupCollection
-from modules.util.torch_util import create_mem_pool, device_equals, mem_pool_context, supports_mem_pool, torch_gc
+from modules.util.torch_util import (
+    create_mem_pool,
+    device_equals,
+    mem_pool_context,
+    print_fragmentation,
+    supports_mem_pool,
+    torch_gc,
+)
 from modules.util.TrainProgress import TrainProgress
 
 import torch
@@ -83,7 +92,7 @@ class BaseModelEmbedding:
             self.vector.requires_grad_(requires_grad)
 
 
-class BaseModel(metaclass=ABCMeta):
+class BaseModel(ModelCaptionDropoutMixin, metaclass=ABCMeta):
     model_type: ModelType
     parameters: NamedParameterGroupCollection | None
     optimizer: Optimizer | None
@@ -100,6 +109,8 @@ class BaseModel(metaclass=ABCMeta):
     cache_in_ram: dict[str, bool]
     offload_conductor: dict[str, LayerOffloadConductor]
     materialize_fn: dict[str, Callable]
+    backup_base_model_name: str | None
+    backup_saved_parts: set[str]
 
     def __init__(
             self,
@@ -110,6 +121,8 @@ class BaseModel(metaclass=ABCMeta):
         self.cache_in_ram = {}
         self.offload_conductor = {}
         self.materialize_fn = {}
+        self.backup_base_model_name = None
+        self.backup_saved_parts = set()
         self.optimizer = None
         self.optimizer_state_dict = None
         self.param_group_mapping = None
@@ -147,6 +160,8 @@ class BaseModel(metaclass=ABCMeta):
             moved |= self._move_part(part, self.temp_device)
         if moved:
             torch_gc()
+        if (self.train_config is not None and self.train_config.debug_mode) or os.environ.get("OT_DEBUG_PROFILES") == "1":
+            print_fragmentation(f"evict({', '.join(parts) or 'all'})")
 
     def materialize_only(self, *parts: str):
         # Materialize exactly `parts` on train_device; evict every other component in ModelType.model_parts()
@@ -162,6 +177,42 @@ class BaseModel(metaclass=ABCMeta):
         # Materialize all of this model's text encoders on train_device, evicting everything else. Samplers
         # call this before encode_text, which reads every text encoder the model has.
         self.materialize_only(*self.model_type.text_encoder_parts())
+
+    def component_attr(self, part: str) -> str:
+        if hasattr(self, f"{part}_1"):
+            return f"{part}_1"
+        if hasattr(self, f"prior_{part}"):
+            return f"prior_{part}"
+        return part
+
+    @contextmanager
+    def materialized_on_temp(self, *parts: str):
+        # Ensure any disk-streamed component still on meta (never materialized yet, or evicted back to meta
+        # because cache_in_ram is off) is materialized and staged on temp_device for full-model saves/backups.
+        # Components are materialized one at a time and immediately evicted to temp_device so VRAM never holds
+        # more than one part; parts whose cache_in_ram was off are evicted back to meta on exit.
+        re_evict: list[tuple[str, str]] = []
+        try:
+            for part in parts or self.model_type.model_parts():
+                stem = self.component_attr(part)
+                component = getattr(self, stem, None)
+                if component is None or self.materialize_fn.get(stem) is None:
+                    continue
+                if not any(p.is_meta for p in component.parameters()):
+                    continue
+
+                if not self.cache_in_ram.get(stem, True):
+                    self.cache_in_ram[stem] = True
+                    re_evict.append((part, stem))
+                self.materialize(part)
+                self.evict(part)
+
+            yield
+        finally:
+            for _, stem in re_evict:
+                self.cache_in_ram[stem] = False
+            if re_evict:
+                self.evict(*(part for part, _ in re_evict))
 
     def _move_part(self, part: str, device: torch.device) -> bool:
         # Move a component (`part`, or `part_1` for the first of several split text encoders) and its LoRA. The
@@ -214,7 +265,7 @@ class BaseModel(metaclass=ABCMeta):
             pool = self._mem_pools.get(stem)
             if pool is None:
                 pool = self._mem_pools[stem] = create_mem_pool(device)
-            with mem_pool_context(pool):
+            with mem_pool_context(pool, device=device):
                 for module in to_move:
                     module.to(device=device)
         else:

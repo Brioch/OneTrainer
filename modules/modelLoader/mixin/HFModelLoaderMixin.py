@@ -5,7 +5,7 @@ import os
 import queue
 import threading
 from abc import ABCMeta
-from itertools import repeat
+from itertools import chain, repeat
 
 from modules.module.quantized.mixin.QuantizedModuleMixin import QuantizedModuleMixin
 from modules.util.config.TrainConfig import QuantizationConfig
@@ -28,7 +28,10 @@ from transformers.core_model_loading import rename_source_key
 import accelerate
 import huggingface_hub
 from accelerate.utils import set_module_tensor_to_device
-from huggingface_hub.utils import EntryNotFoundError
+from huggingface_hub import constants as hf_constants
+from huggingface_hub import parse_hf_uri
+from huggingface_hub.errors import HfUriError
+from huggingface_hub.utils import EntryNotFoundError, HfHubHTTPError, RepositoryNotFoundError
 from safetensors import safe_open
 from safetensors.torch import load_file
 from tqdm import tqdm
@@ -40,6 +43,11 @@ logging.getLogger("httpx").setLevel(logging.WARNING)
 STREAM_READER_THREADS = 4
 
 
+def _stream_read_backend() -> str:
+    # Windows charges commit for whole-file copy-on-write mappings. pread owns each tensor's buffer instead.
+    return "pread" if os.name == "nt" else "mmap"
+
+
 def __stream_reader(
         tid: int,
         nthreads: int,
@@ -49,25 +57,33 @@ def __stream_reader(
         out_queue: queue.Queue,
         done,
         stop: threading.Event,
+        open_lock,
 ):
-    # prefetch reader thread: reads a stripe of the work list into host RAM and feeds the bounded queue. Each thread
-    # owns its safe_open handles (a handle is not safe for concurrent get_tensor). stop lets the main thread break the
-    # stripe early on abort/OOM, so no reader is left executing inside safetensors when the stream unwinds.
-    thread_handles: dict[str, object] = {}
+    # Each reader owns at most one shard handle. Explicit closure also releases storage when an exception's
+    # traceback keeps this frame alive. The queue bounds tensor count, including neither blocked producers nor casts.
+    backend = _stream_read_backend()
     try:
-        for i in range(tid, len(work), nthreads):
-            if stop.is_set():
-                break
-            item = work[i]
-            path = key_to_file[item[0]]
-            handle = thread_handles.get(path)
-            if handle is None:
-                handle = thread_handles[path] = safe_open(path, framework="pt", device="cpu")
-            # cache key is the renamed module-layout key; the file stores the original, so read by the original
-            # (identity when no rename map was built).
-            read_key = source_key_map.get(item[0], item[0]) if source_key_map else item[0]
-            # get_tensor returns a lazy mmap view; .clone() forces the read off disk into host RAM
-            out_queue.put((item, handle.get_tensor(read_key).clone()))
+        with contextlib.ExitStack() as handles:
+            current_path = None
+            handle = None
+            for i in range(tid, len(work), nthreads):
+                if stop.is_set():
+                    break
+                item = work[i]
+                path = key_to_file[item[0]]
+                if path != current_path:
+                    handles.close()
+                    handle = None
+                    # safetensors 0.8 still briefly maps the shard to parse metadata with pread. Serialize opens
+                    # so only one constructor per stream incurs that transient whole-shard commit charge.
+                    with open_lock if backend == "pread" else contextlib.nullcontext():
+                        handle = handles.enter_context(safe_open(path, framework="pt", device="cpu", backend=backend))
+                    current_path = path
+                read_key = source_key_map.get(item[0], item[0]) if source_key_map else item[0]
+                # mmap needs a clone to detach from the shard; pread already returns independently owned storage.
+                value = handle.get_tensor(read_key) if backend == "pread" else handle.get_tensor(read_key).clone()
+                out_queue.put((item, value))
+                del value
     except Exception as e:
         out_queue.put(e)
     finally:
@@ -93,17 +109,18 @@ def _intended_float_dtype(
         module_name: str,
         tensor_name: str,
         dtype: DataType,
-        train_dtype: DataType,
+        train_dtype: DataType | None,
         keep_in_fp32_modules: list[str],
+        fallback_dtype: DataType = DataType.BFLOAT_16,
 ) -> torch.dtype | None:
-    # target dtype for a streamed float tensor, or None to leave it unchanged. A param the quantizer will pack keeps
-    # its dtype (the quantizer converts it); keep-in-fp32 modules and a quantized component's leftover params go to
-    # train_dtype; everything else to the weight dtype.
+    # Shared resident/streamed policy. None leaves quantizer-owned values, or unresolved training dtypes, unchanged.
     if is_quantized_parameter(module, tensor_name):
         return None
-    if dtype.is_quantized() or module_name in keep_in_fp32_modules:
-        # a caller without a train_dtype yet (budget sizing) gets None -> the budget over-estimates these from the
-        # fp32 skeleton; the stream-time caller always passes a real train_dtype.
+    if module_name in keep_in_fp32_modules:
+        return train_dtype.torch_dtype() if train_dtype is not None else None
+    if dtype.is_quantized() and type(module) is nn.Linear:
+        return fallback_dtype.torch_dtype()
+    if dtype.is_quantized():
         return train_dtype.torch_dtype() if train_dtype is not None else None
     return dtype.torch_dtype()
 
@@ -111,8 +128,11 @@ def _intended_float_dtype(
 def _stamp_skeleton_float_dtypes(
         sub_module: nn.Module,
         dtype: DataType,
-        train_dtype: DataType,
+        train_dtype: DataType | None,
         keep_in_fp32_modules: list[str],
+        fallback_dtype: DataType = DataType.BFLOAT_16,
+        *,
+        key_prefix: str = "",
 ):
     # stamp each meta-skeleton float param with the dtype the stream will give it, so the offload VRAM budget (which
     # sizes the still-meta skeleton) measures the real post-load footprint, not init_empty_weights' fp32 default. Free:
@@ -120,11 +140,13 @@ def _stamp_skeleton_float_dtypes(
     # as the stream-time cast so the two agree; quantized weights are left alone (sized via predict_offload_bytes).
     # Buffers are not stamped: they never enter the offload budget.
     for name, module in sub_module.named_modules():
-        module_name = name.split(".")[-1]
+        lookup_name = ".".join(p for p in name.split(".") if p != "checkpoint")
+        module_name = ".".join(p for p in (key_prefix, lookup_name) if p).split(".")[-1]
         for tensor_name, param in module.named_parameters(recurse=False):
-            if not torch.is_floating_point(param):
+            if not param.is_meta or not torch.is_floating_point(param):
                 continue
-            target = _intended_float_dtype(module, module_name, tensor_name, dtype, train_dtype, keep_in_fp32_modules)
+            target = _intended_float_dtype(
+                module, module_name, tensor_name, dtype, train_dtype, keep_in_fp32_modules, fallback_dtype)
             if target is not None and param.dtype != target:
                 param.data = param.data.to(dtype=target)
 
@@ -142,7 +164,10 @@ def stream_module_from_checkpoint(
         source_key_map: dict[str, str] | None = None,
         part_name: str | None = None,
         dest_pool=None,
+        fallback_dtype: DataType = DataType.BFLOAT_16,
 ):
+    from modules.module.quantized.LinearA8 import LinearA8
+
     # Fill a meta skeleton by streaming its checkpoint weights one tensor at a time, so the full checkpoint never lands
     # in RAM. key_prefix scopes the lookup to one sub-module; keys stay checkpoint-absolute. dest_pool routes
     # non-quantized weights straight into a MemPool (quantized modules pack in the default pool).
@@ -152,12 +177,14 @@ def stream_module_from_checkpoint(
     # flat work list of every checkpoint-backed skeleton tensor, so the reader threads below can drive the reads.
     work = []  # (key, sub_module, tensor_name, is_buffer, module_name)
     for name, sub_module in module.named_modules():
-        # gradient checkpointing in compile mode wraps each block in a CheckpointLayer, inserting a ".checkpoint."
+        # A8 keeps floating-point weights, so it never enters quantize_if_ready(). Initialize its compute dtype
+        # on every materialization, including streams that defer weight quantization to a later setup pass.
+        if isinstance(sub_module, LinearA8):
+            sub_module.compute_dtype = train_dtype.torch_dtype()
+        # gradient checkpointing in compile mode wraps each block in a CheckpointLayer, inserting a "checkpoint"
         # level into the live path; the checkpoint keys have none, so strip it before lookup (as LoRAModule does).
-        # The wrapped block itself is named "...N.checkpoint" with no trailing dot, so strip on a dot-terminated name,
-        # else tensors held directly by the block (e.g. Krea 2's scale_shift_table) are never streamed and stay meta.
-        lookup_name = f"{name}.".replace(".checkpoint.", ".")[:-1]
-        module_name = lookup_name.split(".")[-1]
+        lookup_name = ".".join(p for p in name.split(".") if p != "checkpoint")
+        module_name = ".".join(p for p in (key_prefix, lookup_name) if p).split(".")[-1]
         for tensor_name, param in list(sub_module.named_parameters(recurse=False)):
             key = ".".join(p for p in (key_prefix, lookup_name, tensor_name) if p)
             if key in key_to_file and param.is_meta:
@@ -190,10 +217,11 @@ def stream_module_from_checkpoint(
         # tensors that will be quantized stay at their original dtype (the quantizer converts them); everything else is
         # cast to its intended dtype here.
         if torch.is_floating_point(value):
-            target = _intended_float_dtype(sub_module, module_name, tensor_name, dtype, train_dtype, keep_in_fp32_modules)
+            target = _intended_float_dtype(
+                sub_module, module_name, tensor_name, dtype, train_dtype, keep_in_fp32_modules, fallback_dtype)
             if target is not None:
                 value = value.to(dtype=target)
-        with mem_pool_context(dest_pool_for(sub_module)):
+        with mem_pool_context(dest_pool_for(sub_module), device=device):
             set_module_tensor_to_device(sub_module, tensor_name, device, value=value, dtype=value.dtype)
         # quantize outside the pool context so a quantized module's dequant scratch stays in the default pool
         if quantize:
@@ -201,20 +229,18 @@ def stream_module_from_checkpoint(
         if bar is not None:
             bar.update(1)
 
-    # reader threads stripe the work list into host RAM and feed a bounded queue; the main thread drains it and does
-    # H2D + inline quantize on the default stream. Both the parallel reads and overlapping them with the GPU work are
-    # wins. Each reader clones the tensor off its mmap and drops its safetensors handles when it exits (right after its
-    # stripe), so the file mmaps are released early rather than pinned until first use -- keeps page-cache pressure
-    # down. Tensors may land out of order -- place() addresses each by name and inline quant is order-free.
+    # Readers prefetch independently owned tensors while the main thread performs H2D + inline quantization.
+    # Tensors may land out of order; placement addresses them by name.
     nthreads = STREAM_READER_THREADS
     out_queue: queue.Queue = queue.Queue(maxsize=2 * nthreads)
     done = object()
     stop = threading.Event()
+    open_lock = threading.Lock()
 
     threads = [
         threading.Thread(
             target=__stream_reader,
-            args=(tid, nthreads, work, key_to_file, source_key_map, out_queue, done, stop),
+            args=(tid, nthreads, work, key_to_file, source_key_map, out_queue, done, stop, open_lock),
             name=f"stream-reader-{tid}", daemon=True,
         )
         for tid in range(nthreads)
@@ -253,7 +279,7 @@ def stream_module_from_checkpoint(
             target_module = module.get_submodule(parent_path)
             if target_module._parameters[target_name].is_meta:
                 source = module.get_parameter(source_key)
-                with mem_pool_context(dest_pool_for(target_module)):
+                with mem_pool_context(dest_pool_for(target_module), device=device):
                     set_module_tensor_to_device(
                         target_module, target_name, device, value=source.detach().clone(), dtype=source.dtype)
                 if quantize:
@@ -266,8 +292,16 @@ def stream_module_from_checkpoint(
             for buffer_name in sub_module._non_persistent_buffers_set:
                 buffer = sub_module._buffers.get(buffer_name)
                 if buffer is not None and not buffer.is_meta:
-                    with mem_pool_context(dest_pool_for(sub_module)):
+                    with mem_pool_context(dest_pool_for(sub_module), device=device):
                         sub_module._buffers[buffer_name] = buffer.to(device)
+
+    # a tensor whose key did not resolve stays on the meta skeleton, and would only surface deep inside the first
+    # forward as an error naming neither the key nor the lookup. Runs last: a tie target is meta until the fill above.
+    on_meta = next((name for name, tensor in chain(module.named_parameters(), module.named_buffers())
+                    if tensor.is_meta), None)
+    if on_meta is not None:
+        raise RuntimeError(
+            f"no checkpoint key resolved for {'.'.join(p for p in (key_prefix, on_meta) if p)}, left on meta")
 
     if bar is not None:
         bar.close()
@@ -276,6 +310,75 @@ def stream_module_from_checkpoint(
 class HFModelLoaderMixin(metaclass=ABCMeta):
     def __init__(self):
         super().__init__()
+        self.__validated_hf_repositories: set[str] = set()
+        self._backup_path: str = ""
+        self._backup_base_model: str = ""
+        self._loaded_backup_subfolders: set[str] = set()
+
+    def set_backup_context(self, backup_path: str, base_model_name: str):
+        self._backup_path = backup_path
+        self._backup_base_model = base_model_name
+        self._loaded_backup_subfolders = set()
+
+    def _has_backup_subfolder(self, subfolder: str) -> bool:
+        return bool(self._backup_path and subfolder and os.path.isdir(os.path.join(self._backup_path, subfolder)))
+
+    def _resolve_backup_source(
+            self,
+            pretrained_model_name_or_path: str,
+            subfolder: str | None,
+    ) -> tuple[str, str | None]:
+        if pretrained_model_name_or_path == self._backup_base_model and self._has_backup_subfolder(subfolder):
+            self._loaded_backup_subfolders.add(subfolder)
+            return self._backup_path, subfolder
+        return pretrained_model_name_or_path, subfolder
+
+    @staticmethod
+    def __normalize_hf_repo_id(repo_id: str) -> str:
+        if not repo_id.startswith(("http://", "https://")):
+            return repo_id
+
+        try:
+            uri = parse_hf_uri(repo_id)
+        except HfUriError:
+            return repo_id
+
+        if uri.type != "model":
+            raise ValueError(f"Expected a Hugging Face model URL, got a {uri.type} URL.")
+
+        return uri.id
+
+    def _validate_hf_repo_access(
+            self,
+            repo_id: str | None,
+    ):
+        if not repo_id \
+                or os.path.exists(repo_id) \
+                or hf_constants.HF_HUB_OFFLINE:
+            return
+
+        repo_id = self.__normalize_hf_repo_id(repo_id)
+        if repo_id in self.__validated_hf_repositories:
+            return
+
+        token = huggingface_hub.get_token()
+        if token is not None:
+            try:
+                huggingface_hub.whoami(token=token, cache=True)
+            except HfHubHTTPError as e:
+                if e.response.status_code == 401:
+                    raise ValueError("Invalid Hugging Face token.") from None
+                raise
+
+        try:
+            huggingface_hub.auth_check(
+                repo_id=repo_id,
+                repo_type="model",
+                token=token,
+            )
+        except RepositoryNotFoundError as e:
+            raise e.with_traceback(None) from None
+        self.__validated_hf_repositories.add(repo_id)
 
     # ===== LEGACY (non-streaming) load path -- used only when Stream From Disk is off =====
     def __load_sub_module_legacy(
@@ -379,7 +482,8 @@ class HFModelLoaderMixin(metaclass=ABCMeta):
             new_state_dict = {}
             for k, v in state_dict.items():
                 new_k, _ = rename_source_key(
-                    k, weight_renamings, [], prefix=sub_module.base_model_prefix, meta_state_dict=meta_state_dict,
+                    k, weight_renamings, [],
+                    base_model_prefix=sub_module.base_model_prefix, meta_state_dict=meta_state_dict,
                 )
                 new_state_dict[new_k] = v
             state_dict = new_state_dict
@@ -404,17 +508,11 @@ class HFModelLoaderMixin(metaclass=ABCMeta):
 
             if torch.is_floating_point(old_value):
                 old_type = type(old_value)
-                if not is_quantized_parameter(module, tensor_name):
-                    if module_name in keep_in_fp32_modules:
-                        value = value.to(dtype=train_dtype.torch_dtype())
-                    elif dtype.is_quantized() and type(module) is nn.Linear:
-                        # a plain Linear that the quantization layer filter excluded
-                        fallback_dtype = quantization.fallback_dtype if quantization is not None else DataType.BFLOAT_16
-                        value = value.to(dtype=fallback_dtype.torch_dtype())
-                    elif dtype.is_quantized():
-                        value = value.to(dtype=train_dtype.torch_dtype())
-                    else:
-                        value = value.to(dtype=dtype.torch_dtype())
+                fallback_dtype = quantization.fallback_dtype if quantization is not None else DataType.BFLOAT_16
+                target = _intended_float_dtype(
+                    module, module_name, tensor_name, dtype, train_dtype, keep_in_fp32_modules, fallback_dtype)
+                if target is not None:
+                    value = value.to(dtype=target)
 
                 new_value = old_type(value)
 
@@ -452,8 +550,15 @@ class HFModelLoaderMixin(metaclass=ABCMeta):
             train_dtype: DataType,
             pretrained_model_name_or_path: str,
             subfolder: str = "",
-            stream_from_disk: bool = False,
+            stream_from_disk: bool | None = None,
     ):
+        pretrained_model_name_or_path, subfolder = self._resolve_backup_source(pretrained_model_name_or_path, subfolder)
+        self._validate_hf_repo_access(pretrained_model_name_or_path)
+
+        # stream_from_disk None means the caller never streams this sub-module, and a bare module is returned.
+        # Passing True or False marks the call site as stream-capable and always returns a
+        # (sub_module, materialize_fn) pair -- materialize_fn None when not streaming -- so that caller needs no
+        # branch on the flag.
         user_agent = {
             "file_type": "model",
             "framework": "pytorch",
@@ -471,7 +576,7 @@ class HFModelLoaderMixin(metaclass=ABCMeta):
 
         if not stream_from_disk:
             # LEGACY fallback: whole-checkpoint-into-RAM load
-            return self.__load_sub_module_legacy(
+            sub_module = self.__load_sub_module_legacy(
                 sub_module=sub_module,
                 dtype=dtype,
                 train_dtype=train_dtype,
@@ -483,6 +588,11 @@ class HFModelLoaderMixin(metaclass=ABCMeta):
                 pytorch_model_filename="pytorch_model.bin",
                 shard_index_filename="model.safetensors.index.json",
             )
+            if stream_from_disk is None:
+                return sub_module
+            else:
+                # the weights are already in RAM, so there is nothing left to materialize
+                return sub_module, None
 
         keep_in_fp32_modules = module_type._keep_in_fp32_modules or []
         replace_linear_with_quantized_layers(sub_module, dtype, keep_in_fp32_modules, None, copy_parameters=False)
@@ -511,7 +621,8 @@ class HFModelLoaderMixin(metaclass=ABCMeta):
             source_key_map = {}
             for key, file in key_to_file.items():
                 renamed = rename_source_key(
-                    key, weight_renamings, [], prefix=sub_module.base_model_prefix, meta_state_dict=meta_state_dict,
+                    key, weight_renamings, [],
+                    base_model_prefix=sub_module.base_model_prefix, meta_state_dict=meta_state_dict,
                 )[0]
                 renamed_key_to_file[renamed] = file
                 source_key_map[renamed] = key
@@ -567,7 +678,7 @@ class HFModelLoaderMixin(metaclass=ABCMeta):
                 f"No safetensors weights found for '{location}' (looked for {model_filename} and {fp16_filename}). "
                 f"Only pickle .bin checkpoints are present, which are not supported; convert the model to "
                 f"safetensors.")
-        with safe_open(full_filename, framework="pt") as f:
+        with safe_open(full_filename, framework="pt", backend=_stream_read_backend()) as f:
             for key in f.keys():  # noqa: SIM118 -- safe_open handle, not a dict
                 key_to_file[key] = full_filename
 
@@ -581,8 +692,15 @@ class HFModelLoaderMixin(metaclass=ABCMeta):
             pretrained_model_name_or_path: str,
             subfolder: str | None = None,
             quantization: QuantizationConfig | None = None,
-            stream_from_disk: bool = False,
+            stream_from_disk: bool | None = None,
     ):
+        pretrained_model_name_or_path, subfolder = self._resolve_backup_source(pretrained_model_name_or_path, subfolder)
+        self._validate_hf_repo_access(pretrained_model_name_or_path)
+
+        # stream_from_disk None means the caller never streams this sub-module, and a bare module is returned.
+        # Passing True or False marks the call site as stream-capable and always returns a
+        # (sub_module, materialize_fn) pair -- materialize_fn None when not streaming -- so that caller needs no
+        # branch on the flag.
         user_agent = {
             "file_type": "model",
             "framework": "pytorch",
@@ -600,7 +718,7 @@ class HFModelLoaderMixin(metaclass=ABCMeta):
 
         if not stream_from_disk:
             # LEGACY fallback: whole-checkpoint-into-RAM load
-            return self.__load_sub_module_legacy(
+            sub_module = self.__load_sub_module_legacy(
                 sub_module=sub_module,
                 dtype=dtype,
                 train_dtype=train_dtype,
@@ -612,12 +730,18 @@ class HFModelLoaderMixin(metaclass=ABCMeta):
                 pytorch_model_filename="diffusion_pytorch_model.bin",
                 shard_index_filename="diffusion_pytorch_model.safetensors.index.json",
             )
+            if stream_from_disk is None:
+                return sub_module
+            else:
+                # the weights are already in RAM, so there is nothing left to materialize
+                return sub_module, None
 
         keep_in_fp32_modules = module_type._keep_in_fp32_modules or []
         replace_linear_with_quantized_layers(sub_module, dtype, keep_in_fp32_modules, quantization, copy_parameters=False)
+        fallback_dtype = quantization.fallback_dtype if quantization is not None else DataType.BFLOAT_16
         # stamp with train_dtype=None: the per-part train_dtype is only known at materialize, so keep-in-fp32 and
         # quantized-leftover params stay fp32 in the skeleton (a safe budget over-estimate); see _intended_float_dtype
-        _stamp_skeleton_float_dtypes(sub_module, dtype, None, keep_in_fp32_modules)
+        _stamp_skeleton_float_dtypes(sub_module, dtype, None, keep_in_fp32_modules, fallback_dtype)
 
         key_to_file = self.__resolve_shard_key_to_file(
             pretrained_model_name_or_path, subfolder,
@@ -633,7 +757,7 @@ class HFModelLoaderMixin(metaclass=ABCMeta):
             sub_module._fix_state_dict_keys_on_load(key_to_file)
 
         return self.__finish_sub_module_load(
-            sub_module, dtype, train_dtype, keep_in_fp32_modules, key_to_file)
+            sub_module, dtype, train_dtype, keep_in_fp32_modules, key_to_file, quantization=quantization)
 
     def __finish_sub_module_load(
             self,
@@ -643,19 +767,26 @@ class HFModelLoaderMixin(metaclass=ABCMeta):
             keep_in_fp32_modules: list[str],
             key_to_file: dict[str, str],
             source_key_map: dict[str, str] | None = None,
+            *,
+            quantization: QuantizationConfig | None = None,
     ):
         tied_weights_keys = getattr(sub_module, "_tied_weights_keys", None)
+        fallback_dtype = quantization.fallback_dtype if quantization is not None else DataType.BFLOAT_16
 
         # module/key_prefix let the layer-offload conductor reuse this same closure to stream one layer at a time
         # (module=that layer, key_prefix=its path in the checkpoint) as well as the non-layer remainder
         # (module=the whole sub-module, key_prefix=""). Whole-module callers pass neither and stream everything.
         def materialize_fn(
                 module: nn.Module, device: torch.device, train_dtype: DataType, key_prefix: str = "",
-                part_name: str | None = None, dest_pool=None):
+                part_name: str | None = None, dest_pool=None, *, prepare_only: bool = False):
+            _stamp_skeleton_float_dtypes(
+                module, dtype, train_dtype, keep_in_fp32_modules, fallback_dtype, key_prefix=key_prefix)
+            if prepare_only:
+                return
             stream_module_from_checkpoint(
                 module, device, key_to_file, dtype, train_dtype,
                 keep_in_fp32_modules, tied_weights_keys, quantize=True, key_prefix=key_prefix,
-                source_key_map=source_key_map, part_name=part_name, dest_pool=dest_pool)
+                source_key_map=source_key_map, part_name=part_name, dest_pool=dest_pool, fallback_dtype=fallback_dtype)
 
         return sub_module, materialize_fn
 
@@ -679,17 +810,10 @@ class HFModelLoaderMixin(metaclass=ABCMeta):
                 if value is not None and torch.is_floating_point(value):
                     old_type = type(value)
                     if not is_quantized_parameter(module, tensor_name):
-                        if module_name in keep_in_fp32_modules:
-                            value = value.to(dtype=train_dtype.torch_dtype())
-                        elif dtype.is_quantized() and type(module) is nn.Linear:
-                            # a plain Linear that the quantization layer filter excluded
-                            fallback_dtype = quantization.fallback_dtype if quantization is not None else DataType.BFLOAT_16
-                            value = value.to(dtype=fallback_dtype.torch_dtype())
-                        elif dtype.is_quantized():
-                            value = value.to(dtype=train_dtype.torch_dtype())
-                        else:
-                            value = value.to(dtype=dtype.torch_dtype())
-
+                        fallback_dtype = quantization.fallback_dtype if quantization is not None else DataType.BFLOAT_16
+                        target = _intended_float_dtype(
+                            module, module_name, tensor_name, dtype, train_dtype, keep_in_fp32_modules, fallback_dtype)
+                        value = value.to(dtype=target)
                         value = old_type(value)
 
                         if is_buffer:
@@ -744,8 +868,7 @@ class HFModelLoaderMixin(metaclass=ABCMeta):
         # a single-file (optionally GGUF-quantized) checkpoint is loaded directly, using
         # a separate repo to source the model config if the checkpoint doesn't carry one;
         # otherwise the transformer is loaded from its subfolder in the base model repo.
-        # Always returns a (transformer, materialize_fn) pair -- materialize_fn None when not streamed -- so callers
-        # pass stream_from_disk through.
+        # Returns a (transformer, materialize_fn) pair, materialize_fn None when not streamed.
         if transformer_model_name:
             single_file_kwargs = {}
             if config is not None:
@@ -763,10 +886,10 @@ class HFModelLoaderMixin(metaclass=ABCMeta):
                 transformer, weight_dtypes.transformer, weight_dtypes.train_dtype, quantization,
             )
             return transformer, None
-        elif stream_from_disk:
-            # stream from disk: meta skeleton + materialize closure; weights are streamed and quantized to the compute
-            # device on use and evicted back to meta afterwards, so the full unquantized module never lands in RAM.
-            # train_dtype is applied per-materialize, not here.
+        else:
+            # when streaming, this yields a meta skeleton + materialize closure: weights are streamed and quantized
+            # to the compute device on use and evicted back to meta afterwards, so the full unquantized module never
+            # lands in RAM, and train_dtype is applied per-materialize rather than here.
             return self._load_diffusers_sub_module(
                 module_type,
                 weight_dtypes.transformer,
@@ -774,18 +897,8 @@ class HFModelLoaderMixin(metaclass=ABCMeta):
                 base_model_name,
                 "transformer",
                 quantization,
-                stream_from_disk=True,
+                stream_from_disk=stream_from_disk,
             )
-        else:
-            transformer = self._load_diffusers_sub_module(
-                module_type,
-                weight_dtypes.transformer,
-                weight_dtypes.train_dtype,
-                base_model_name,
-                "transformer",
-                quantization,
-            )
-            return transformer, None
 
     def _load_text_encoder(
             self,
@@ -796,28 +909,18 @@ class HFModelLoaderMixin(metaclass=ABCMeta):
             subfolder: str,
             stream_from_disk: bool = False,
     ):
-        # text encoders have no single-file override and always load from their subfolder. Always returns a
-        # (text_encoder, materialize_fn) pair -- materialize_fn None when not streamed -- mirroring _load_transformer.
+        # text encoders have no single-file override and always load from their subfolder. Returns a
+        # (text_encoder, materialize_fn) pair, materialize_fn None when not streamed, mirroring _load_transformer.
         # dtype/train_dtype are explicit rather than a weight_dtypes bundle since a model can hold several encoders
         # (text_encoder, text_encoder_2, ...) with differing dtypes.
-        if stream_from_disk:
-            return self._load_transformers_sub_module(
-                module_type,
-                dtype,
-                train_dtype,
-                base_model_name,
-                subfolder,
-                stream_from_disk=True,
-            )
-        else:
-            text_encoder = self._load_transformers_sub_module(
-                module_type,
-                dtype,
-                train_dtype,
-                base_model_name,
-                subfolder,
-            )
-            return text_encoder, None
+        return self._load_transformers_sub_module(
+            module_type,
+            dtype,
+            train_dtype,
+            base_model_name,
+            subfolder,
+            stream_from_disk=stream_from_disk,
+        )
 
     def _load_vae(
             self,
