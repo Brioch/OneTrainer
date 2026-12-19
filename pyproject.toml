@@ -125,6 +125,38 @@ rocm = [
   "triton-windows>=3.9.0.post30,<3.10; sys_platform == 'win32'",
 ]
 
+[tool.uv]
+# The platform extras pin different torch builds: let uv lock them as alternatives.
+# Use: uv run --extra cuda13 scripts/train_ui_qt.py
+conflicts = [[{ extra = "cpu" }, { extra = "cuda12" }, { extra = "cuda13" }, { extra = "rocm" }]]
+
+[[tool.uv.index]]
+name = "pytorch-cu134"
+url = "https://download.pytorch.org/whl/cu134"
+explicit = true
+
+[[tool.uv.index]]
+name = "pytorch-cu126"
+url = "https://download.pytorch.org/whl/cu126"
+explicit = true
+
+[[tool.uv.index]]
+name = "pytorch-cpu"
+url = "https://download.pytorch.org/whl/cpu"
+explicit = true
+
+[tool.uv.sources]
+torch = [
+  { index = "pytorch-cu134", extra = "cuda13" },
+  { index = "pytorch-cu126", extra = "cuda12" },
+  { index = "pytorch-cpu", extra = "cpu", marker = "sys_platform != 'darwin'" },
+]
+torchvision = [
+  { index = "pytorch-cu134", extra = "cuda13" },
+  { index = "pytorch-cu126", extra = "cuda12" },
+  { index = "pytorch-cpu", extra = "cpu", marker = "sys_platform != 'darwin'" },
+]
+
 [tool.setuptools]
 packages = []
 
